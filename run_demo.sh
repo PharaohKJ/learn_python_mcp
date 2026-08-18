@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # デモ一括実行スクリプト:
-#   1. Web サービス(FastAPI)を起動
-#   2. サンプルデータを登録
-#   3. MCP-Client から自然言語で問い合わせ(既定: 「1万円以上の商品が欲しい」)
+#   1. 2 つの Web サービス(商品カタログ / 在庫管理)を起動
+#   2. それぞれにサンプルデータを登録
+#   3. MCP-Application を起動(引数なしならプロンプトに入る。引数があればその依頼を実行)
+#
+# LLM の API キーが必須です(未設定の場合は 3. で設定方法を案内して終了します)。
 #
 # 使い方:
-#   ./run_demo.sh
-#   ./run_demo.sh "5万円以下のパソコンが欲しい" "タグの一覧を教えて"
-#   PORT=9000 ./run_demo.sh
+#   ./run_demo.sh                                  # チャットのプロンプトに入る
+#   ./run_demo.sh "1万円以上の商品が欲しい"           # 単発の依頼
+#   ./run_demo.sh "在庫が10個以上ある製品を教えて" "マウスを5個入庫して"
+#   PORT=9000 INVENTORY_PORT=9001 ./run_demo.sh
+#
+# API キーは .env に書くか export する(詳細は README 「API キーの設定方法」):
+#   cp .env.example .env
+#   MCP_ENV_FILE=~/secrets/mcp.env ./run_demo.sh   # 別の場所の .env を使う場合
 
 set -euo pipefail
 
@@ -21,38 +28,46 @@ else
 fi
 
 PORT="${PORT:-8765}"
-BASE_URL="http://127.0.0.1:${PORT}"
-export CATALOG_API_BASE_URL="$BASE_URL"
+INVENTORY_PORT="${INVENTORY_PORT:-8766}"
+export CATALOG_API_BASE_URL="http://127.0.0.1:${PORT}"
+export INVENTORY_API_BASE_URL="http://127.0.0.1:${INVENTORY_PORT}"
 
-QUESTIONS=("$@")
-if [[ ${#QUESTIONS[@]} -eq 0 ]]; then
-  QUESTIONS=("1万円以上の商品が欲しい")
-fi
-
-echo "=== 1. Web サービスを起動 (${BASE_URL}) ==="
-"$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" --app-dir WebService --log-level warning &
-SERVER_PID=$!
+PIDS=()
 cleanup() {
-  if kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
+  for pid in "${PIDS[@]:-}"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
 }
 trap cleanup EXIT
 
-for _ in $(seq 1 40); do
-  if curl -sf "${BASE_URL}/health" >/dev/null; then
-    break
-  fi
-  sleep 0.25
-done
-curl -sf "${BASE_URL}/health" >/dev/null || { echo "Web サービスの起動に失敗しました"; exit 1; }
-echo "起動しました (OpenAPI: ${BASE_URL}/docs)"
+start_service() {  # 名前 / モジュール / ディレクトリ / ポート
+  local label="$1" module="$2" app_dir="$3" port="$4"
+  "$PYTHON" -m uvicorn "$module" --host 127.0.0.1 --port "$port" --app-dir "$app_dir" --log-level warning &
+  PIDS+=("$!")
+  local base_url="http://127.0.0.1:${port}"
+  for _ in $(seq 1 40); do
+    if curl -sf "${base_url}/health" >/dev/null; then
+      echo "${label} を起動しました (OpenAPI: ${base_url}/docs)"
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "${label} の起動に失敗しました"
+  exit 1
+}
+
+echo "=== 1. Web サービスを 2 つ起動 ==="
+start_service "商品カタログ" "product_app.main:app" "Product-Web-Service" "$PORT"
+start_service "在庫管理" "inventory_app.main:app" "Inventory-Web-Service" "$INVENTORY_PORT"
 echo
 
 echo "=== 2. サンプルデータを登録 ==="
-"$PYTHON" WebService/seed_data.py --reset
+"$PYTHON" Product-Web-Service/seed_data.py --reset
+"$PYTHON" Inventory-Web-Service/seed_data.py --reset
 echo
 
-echo "=== 3. MCP-Client から自然言語で問い合わせ ==="
-"$PYTHON" MCP-Client/client.py "${QUESTIONS[@]}"
+echo "=== 3. MCP-Application (2 つの MCP サーバーに接続) ==="
+"$PYTHON" MCP-Application/app.py "$@"

@@ -1,8 +1,8 @@
 """サンプルデータを登録するスクリプト.
 
 使い方:
-    python WebService/seed_data.py            # 既存データを保持したまま追加
-    python WebService/seed_data.py --reset    # 商品とタグを全削除してから登録
+    python Product-Web-Service/seed_data.py            # 既存データを保持したまま追加
+    python Product-Web-Service/seed_data.py --reset    # 商品とタグを全削除してから登録
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app import crud, models, schemas  # noqa: E402
-from app.database import SessionLocal, init_db  # noqa: E402
+from product_app import crud, models, schemas  # noqa: E402
+from product_app.database import SessionLocal, init_db  # noqa: E402
 
 SAMPLE_PRODUCTS: list[dict[str, object]] = [
     {

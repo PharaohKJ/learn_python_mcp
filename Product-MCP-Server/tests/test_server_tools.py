@@ -1,7 +1,7 @@
 """MCP サーバーのエンドツーエンドテスト.
 
 実際に MCP サーバーを子プロセスとして起動し、stdio 経由でツールを呼び出して
-ラップ対象の WebService(REST API) まで通ることを確認する。
+ラップ対象の Product-Web-Service(REST API) まで通ることを確認する。
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from conftest import MCPClientRunner
+from conftest import ProductMCP
 
 EXPECTED_TOOLS = {
     "search_products",
@@ -35,14 +35,14 @@ def _tag_names(product: dict[str, Any]) -> set[str]:
 # --- メタ情報 -----------------------------------------------------------
 
 
-def test_health_check(mcp_client: MCPClientRunner, catalog_api: str) -> None:
+def test_health_check(mcp_client: ProductMCP, catalog_api: str) -> None:
     result = mcp_client.call("health_check")
 
     assert result["status"] == "ok"
     assert result["api_base_url"] == catalog_api
 
 
-def test_list_tools_exposes_twelve_tools(mcp_client: MCPClientRunner) -> None:
+def test_list_tools_exposes_twelve_tools(mcp_client: ProductMCP) -> None:
     tools = mcp_client.tools
 
     assert len(tools) == 12
@@ -53,7 +53,7 @@ def test_list_tools_exposes_twelve_tools(mcp_client: MCPClientRunner) -> None:
         assert tool.input_schema.get("type") == "object"
 
 
-def test_search_products_input_schema(mcp_client: MCPClientRunner) -> None:
+def test_search_products_input_schema(mcp_client: ProductMCP) -> None:
     schema = next(tool.input_schema for tool in mcp_client.tools if tool.name == "search_products")
 
     assert set(schema["properties"]) >= {
@@ -68,7 +68,7 @@ def test_search_products_input_schema(mcp_client: MCPClientRunner) -> None:
     }
 
 
-def test_catalog_stats(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_catalog_stats(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("catalog_stats")
 
     assert result["product_count"] == len(all_products)
@@ -81,7 +81,7 @@ def test_catalog_stats(mcp_client: MCPClientRunner, all_products: list[dict[str,
 # --- 検索 ---------------------------------------------------------------
 
 
-def test_search_products_min_price(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_min_price(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("search_products", {"min_price": 10000, "limit": 200})
 
     expected = [p for p in all_products if p["price"] >= 10000]
@@ -92,7 +92,7 @@ def test_search_products_min_price(mcp_client: MCPClientRunner, all_products: li
     assert {item["id"] for item in result["items"]} == {p["id"] for p in expected}
 
 
-def test_search_products_min_and_max_price(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_min_and_max_price(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("search_products", {"min_price": 10000, "max_price": 50000, "limit": 200})
 
     expected = [p for p in all_products if 10000 <= p["price"] <= 50000]
@@ -102,7 +102,7 @@ def test_search_products_min_and_max_price(mcp_client: MCPClientRunner, all_prod
     assert {item["id"] for item in result["items"]} == {p["id"] for p in expected}
 
 
-def test_search_products_max_price_only(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_max_price_only(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("search_products", {"max_price": 10000, "limit": 200})
 
     expected = [p for p in all_products if p["price"] <= 10000]
@@ -110,7 +110,7 @@ def test_search_products_max_price_only(mcp_client: MCPClientRunner, all_product
     assert all(item["price"] <= 10000 for item in result["items"])
 
 
-def test_search_products_sort_and_limit(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_sort_and_limit(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("search_products", {"sort": "price_asc", "limit": 3})
 
     prices = [item["price"] for item in result["items"]]
@@ -123,7 +123,7 @@ def test_search_products_sort_and_limit(mcp_client: MCPClientRunner, all_product
     assert descending["items"][0]["price"] == max(p["price"] for p in all_products)
 
 
-def test_search_products_by_tag(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_by_tag(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("search_products", {"tags": ["家具"], "limit": 200})
 
     expected = [p for p in all_products if "家具" in _tag_names(p)]
@@ -132,7 +132,7 @@ def test_search_products_by_tag(mcp_client: MCPClientRunner, all_products: list[
     assert all("家具" in _tag_names(item) for item in result["items"])
 
 
-def test_search_products_match_all_tags(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_match_all_tags(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     tags = ["周辺機器", "オーディオ"]
 
     any_match = mcp_client.call("search_products", {"tags": tags, "limit": 200})
@@ -147,7 +147,7 @@ def test_search_products_match_all_tags(mcp_client: MCPClientRunner, all_product
     assert all_match["total"] < any_match["total"]
 
 
-def test_search_products_tag_and_price(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_search_products_tag_and_price(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     result = mcp_client.call("search_products", {"tags": ["周辺機器"], "min_price": 10000, "limit": 200})
 
     expected = [p for p in all_products if "周辺機器" in _tag_names(p) and p["price"] >= 10000]
@@ -156,7 +156,7 @@ def test_search_products_tag_and_price(mcp_client: MCPClientRunner, all_products
     assert all(item["price"] >= 10000 and "周辺機器" in _tag_names(item) for item in result["items"])
 
 
-def test_search_products_keyword(mcp_client: MCPClientRunner) -> None:
+def test_search_products_keyword(mcp_client: ProductMCP) -> None:
     result = mcp_client.call("search_products", {"keyword": "キーボード", "limit": 200})
 
     assert result["total"] >= 1
@@ -166,14 +166,14 @@ def test_search_products_keyword(mcp_client: MCPClientRunner) -> None:
     )
 
 
-def test_search_products_no_match(mcp_client: MCPClientRunner) -> None:
+def test_search_products_no_match(mcp_client: ProductMCP) -> None:
     result = mcp_client.call("search_products", {"min_price": 100_000_000})
 
     assert result["total"] == 0
     assert result["items"] == []
 
 
-def test_list_tags(mcp_client: MCPClientRunner) -> None:
+def test_list_tags(mcp_client: ProductMCP) -> None:
     result = mcp_client.call("list_tags")
 
     names = {tag["name"] for tag in result["items"]}
@@ -181,7 +181,7 @@ def test_list_tags(mcp_client: MCPClientRunner) -> None:
     assert {"パソコン", "家具", "周辺機器"} <= names
 
 
-def test_get_tag_and_keyword_filter(mcp_client: MCPClientRunner) -> None:
+def test_get_tag_and_keyword_filter(mcp_client: ProductMCP) -> None:
     listed = mcp_client.call("list_tags", {"keyword": "家具"})
     assert [tag["name"] for tag in listed["items"]] == ["家具"]
 
@@ -194,7 +194,7 @@ def test_get_tag_and_keyword_filter(mcp_client: MCPClientRunner) -> None:
 # --- CRUD ---------------------------------------------------------------
 
 
-def test_product_crud_round_trip(mcp_client: MCPClientRunner) -> None:
+def test_product_crud_round_trip(mcp_client: ProductMCP) -> None:
     created = mcp_client.call(
         "create_product",
         {
@@ -231,7 +231,7 @@ def test_product_crud_round_trip(mcp_client: MCPClientRunner) -> None:
         mcp_client.call("get_product", {"product_id": product_id})
 
 
-def test_tag_crud_round_trip(mcp_client: MCPClientRunner) -> None:
+def test_tag_crud_round_trip(mcp_client: ProductMCP) -> None:
     created = mcp_client.call("create_tag", {"name": "季節限定", "description": "期間限定の商品"})
     tag_id = created["id"]
     assert created["name"] == "季節限定"
@@ -249,27 +249,27 @@ def test_tag_crud_round_trip(mcp_client: MCPClientRunner) -> None:
 # --- エラー -------------------------------------------------------------
 
 
-def test_get_product_not_found_raises(mcp_client: MCPClientRunner) -> None:
+def test_get_product_not_found_raises(mcp_client: ProductMCP) -> None:
     with pytest.raises(RuntimeError) as excinfo:
         mcp_client.call("get_product", {"product_id": 999_999})
 
     assert "404" in str(excinfo.value)
 
 
-def test_update_and_delete_missing_product_raise(mcp_client: MCPClientRunner) -> None:
+def test_update_and_delete_missing_product_raise(mcp_client: ProductMCP) -> None:
     with pytest.raises(RuntimeError):
         mcp_client.call("update_product", {"product_id": 999_999, "price": 100})
     with pytest.raises(RuntimeError):
         mcp_client.call("delete_product", {"product_id": 999_999})
 
 
-def test_invalid_arguments_raise(mcp_client: MCPClientRunner) -> None:
+def test_invalid_arguments_raise(mcp_client: ProductMCP) -> None:
     """スキーマ違反(負の価格)は MCP 側でエラーになる."""
     with pytest.raises(RuntimeError):
         mcp_client.call("search_products", {"min_price": -1})
 
 
-def test_state_is_unchanged_after_crud(mcp_client: MCPClientRunner, all_products: list[dict[str, Any]]) -> None:
+def test_state_is_unchanged_after_crud(mcp_client: ProductMCP, all_products: list[dict[str, Any]]) -> None:
     """CRUD テストの後もサンプルデータの件数が保たれている."""
     stats = mcp_client.call("catalog_stats")
 

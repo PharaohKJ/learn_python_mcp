@@ -3,6 +3,10 @@ __pycache__/
 *.pyc
 *.db
 .pytest_cache/
-WebService/data/
+Product-Web-Service/data/
+Inventory-Web-Service/data/
 .idea/
 .DS_Store
+.env
+.env.*
+!.env.example

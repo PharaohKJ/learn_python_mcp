@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-# WebService ディレクトリを import パスに追加して `from app...` を可能にする
+# Product-Web-Service ディレクトリを import パスに追加して `from product_app...` を可能にする
 WEBSERVICE_DIR = Path(__file__).resolve().parent.parent
 if str(WEBSERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(WEBSERVICE_DIR))
@@ -23,9 +23,9 @@ os.environ["CATALOG_DATABASE_URL"] = f"sqlite:///{TEST_DB_PATH}"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import models  # noqa: E402
-from app.database import DATABASE_URL, engine, init_db  # noqa: E402
-from app.main import app as fastapi_app  # noqa: E402
+from product_app import models  # noqa: E402
+from product_app.database import DATABASE_URL, engine, init_db  # noqa: E402
+from product_app.main import app as fastapi_app  # noqa: E402
 
 assert DATABASE_URL == f"sqlite:///{TEST_DB_PATH}", "テストが本番 DB を指しています"
 

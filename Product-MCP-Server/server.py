@@ -1,10 +1,10 @@
 """商品カタログ REST API をラップする MCP サーバー.
 
-WebService(FastAPI) の REST API を、MCP のツールとして LLM / クライアントに公開する。
+Product-Web-Service(FastAPI) の REST API を、MCP のツールとして LLM / クライアントに公開する。
 
 起動方法:
-    python MCP-Server/server.py                     # stdio トランスポート
-    CATALOG_API_BASE_URL=http://127.0.0.1:8000 python MCP-Server/server.py
+    python Product-MCP-Server/server.py                     # stdio トランスポート
+    CATALOG_API_BASE_URL=http://127.0.0.1:8000 python Product-MCP-Server/server.py
 
 環境変数:
     CATALOG_API_BASE_URL  ラップ対象の Web サービスのベース URL (既定: http://127.0.0.1:8000)
