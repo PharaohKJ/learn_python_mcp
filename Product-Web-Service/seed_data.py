@@ -12,7 +12,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Shared-Logging"))
 
+import trace_log  # noqa: E402
 from product_app import crud, models, schemas  # noqa: E402
 from product_app.database import SessionLocal, init_db  # noqa: E402
 
@@ -158,6 +160,12 @@ def seed(*, do_reset: bool = False) -> None:
             created += 1
 
         summary = crud.stats(db)
+        trace_log.log_event(
+            "seed.done",
+            target="product-catalog",
+            summary=f"新規商品 {created} 件",
+            data={"reset": do_reset, "created": created, **summary},
+        )
         print(f"サンプルデータ登録完了: 新規商品 {created} 件")
         print(
             "現在の状態: 商品 {product_count} 件 / タグ {tag_count} 件 / "
@@ -171,6 +179,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="商品カタログのサンプルデータを登録する")
     parser.add_argument("--reset", action="store_true", help="既存データを削除してから登録する")
     args = parser.parse_args()
+    trace_log.setup("product-seed")  # 共通のトレースログに登録作業も残す
     seed(do_reset=args.reset)
 
 

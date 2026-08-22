@@ -9,19 +9,33 @@ Inventory-Web-Service(FastAPI) の REST API を、MCP のツールとして LLM 
 環境変数:
     INVENTORY_API_BASE_URL  ラップ対象の Web サービスのベース URL (既定: http://127.0.0.1:8001)
     INVENTORY_API_TIMEOUT   HTTP タイムアウト(秒, 既定: 10)
+    MCP_LOG_FILE            共通トレースログの出力先 (既定: <プロジェクトルート>/logs/mcp-trace.log)
 """
 
 from __future__ import annotations
 
 import os
+import sys
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
+# 全モジュール共通のトレースログ(Shared-Logging)を import できるようにする
+SHARED_LOGGING_DIR = Path(__file__).resolve().parent.parent / "Shared-Logging"
+if str(SHARED_LOGGING_DIR) not in sys.path:
+    sys.path.insert(0, str(SHARED_LOGGING_DIR))
+
+import trace_log  # noqa: E402
+from mcp_trace import server_middleware  # noqa: E402
+
 API_BASE_URL = os.getenv("INVENTORY_API_BASE_URL", "http://127.0.0.1:8001").rstrip("/")
 REQUEST_TIMEOUT = float(os.getenv("INVENTORY_API_TIMEOUT", "10"))
+
+# 受信したツール呼び出しと REST 呼び出しを共通のトレースログへ記録する
+trace_log.setup("inventory-mcp-server", api_base_url=API_BASE_URL)
 
 server = MCPServer(
     name="product-inventory",
@@ -36,6 +50,7 @@ server = MCPServer(
         "変動した日付で絞り込める(date_to はその日を含む)。日付・日時はすべて UTC 基準で扱う。\n"
         "このサービスは値段を持たない(値段は商品カタログ側のサービスが扱う)。"
     ),
+    middleware=[server_middleware()],
 )
 
 
@@ -44,26 +59,37 @@ def _url(path: str) -> str:
 
 
 async def _request(method: str, path: str, **kwargs: Any) -> Any:
-    """REST API を呼び出し、JSON を返す. エラーは分かりやすい例外に変換する."""
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        try:
-            response = await client.request(method, _url(path), **kwargs)
-        except httpx.HTTPError as exc:  # 接続不能など
-            raise RuntimeError(
-                f"在庫管理 API ({API_BASE_URL}) に接続できません: {exc}. Web サービスが起動しているか確認してください。"
-            ) from exc
+    """REST API を呼び出し、JSON を返す. エラーは分かりやすい例外に変換する.
 
-    if response.status_code >= 400:
-        detail: Any
-        try:
-            detail = response.json().get("detail", response.text)
-        except ValueError:
-            detail = response.text
-        raise RuntimeError(f"API エラー ({response.status_code}): {detail}")
+    呼び出しの内容と結果はトレースログに記録し、trace ID を HTTP ヘッダで
+    Web サービス側へ引き継ぐ(1 依頼の流れを 1 本のログで追えるようにするため)。
+    """
+    with trace_log.span(
+        "rest",
+        target=f"{method} {path}",
+        data={"url": _url(path), "params": kwargs.get("params"), "json": kwargs.get("json")},
+    ) as span:
+        headers = {**kwargs.pop("headers", {}), **trace_log.trace_headers()}
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            try:
+                response = await client.request(method, _url(path), headers=headers, **kwargs)
+            except httpx.HTTPError as exc:  # 接続不能など
+                raise RuntimeError(
+                    f"在庫管理 API ({API_BASE_URL}) に接続できません: {exc}. Web サービスが起動しているか確認してください。"
+                ) from exc
 
-    if not response.content:
-        return None
-    return response.json()
+        if response.status_code >= 400:
+            detail: Any
+            try:
+                detail = response.json().get("detail", response.text)
+            except ValueError:
+                detail = response.text
+            # 例外は span が `rest.error` として記録する(status と detail はメッセージに含まれる)
+            raise RuntimeError(f"API エラー ({response.status_code}): {detail}")
+
+        body = response.json() if response.content else None
+        span.finish(summary=str(response.status_code), status=response.status_code, body=body)
+        return body
 
 
 # --- 在庫ツール ---------------------------------------------------------

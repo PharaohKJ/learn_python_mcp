@@ -36,6 +36,12 @@ from mcp.client.stdio import stdio_client
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# 全モジュール共通のトレースログ(Shared-Logging)を import できるようにする
+if str(PROJECT_ROOT / "Shared-Logging") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "Shared-Logging"))
+
+import trace_log  # noqa: E402
+
 
 @dataclass(frozen=True)
 class ToolInfo:
@@ -115,11 +121,27 @@ class MCPClient:
         return None
 
     async def call(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        """ツールを呼び出して、構造化された結果(dict など)を返す."""
-        result = await self._session.call_tool(name, arguments or {})
-        texts = [getattr(block, "text", "") for block in result.content if getattr(block, "text", None)]
-        if result.is_error:
-            raise RuntimeError("\n".join(texts) or f"ツール {name} の呼び出しに失敗しました")
+        """ツールを呼び出して、構造化された結果(dict など)を返す.
+
+        呼び出しと結果は共通のトレースログに記録し、trace ID を MCP の `_meta` に載せて
+        サーバー側へ引き継ぐ(サーバー・Web サービスのログと同じ trace で並ぶ)。
+        """
+        with trace_log.span(
+            "mcp.call",
+            target=f"{self.name}/{name}",
+            data={"arguments": arguments or {}},
+        ) as span:
+            result = await self._session.call_tool(name, arguments or {}, meta=trace_log.trace_meta())
+            texts = [getattr(block, "text", "") for block in result.content if getattr(block, "text", None)]
+            if result.is_error:
+                raise RuntimeError("\n".join(texts) or f"ツール {name} の呼び出しに失敗しました")
+            value = self._decode(result, texts)
+            span.finish(data={"result": value})
+            return value
+
+    @staticmethod
+    def _decode(result: Any, texts: list[str]) -> Any:
+        """MCP の応答から使いやすい値(dict など)を取り出す."""
         if result.structured_content is not None:
             return result.structured_content
         for text in texts:
@@ -150,6 +172,12 @@ async def connect(spec: ServerSpec, *, quiet: bool = True) -> AsyncIterator[MCPC
                 )
                 for tool in listed.tools
             ]
+            trace_log.log_event(
+                "mcp.connect",
+                target=spec.name,
+                summary=f"{spec.display_name}: ツール {len(tools)} 個",
+                data={"script": str(params.args), "tools": [tool.name for tool in tools]},
+            )
             yield MCPClient(spec, session, tools, instructions=session.instructions or "")
     finally:
         if quiet:

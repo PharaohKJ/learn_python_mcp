@@ -7,6 +7,9 @@ Application(Host) の中核。`ToolRouter` が束ねたツール一覧を LLM �
 API キー(ANTHROPIC_API_KEY もしくは OPENAI_API_KEY)は必須で、どちらも無い場合は
 アプリケーションが設定方法を案内して終了する(キー無しで動く代替経路は用意していない)。
 
+LLM との往復(送った依頼と、返ってきた回答やツール選択)は共通のトレースログに
+`llm.request` / `llm.response` として記録する(API キーは伏せ字になる)。
+
 環境変数(`.env` ファイルに書いても読み込まれる。詳細は env_config.py):
     ANTHROPIC_API_KEY / ANTHROPIC_MODEL (既定: claude-sonnet-4-5)
     OPENAI_API_KEY / OPENAI_MODEL (既定: gpt-4o-mini) / OPENAI_BASE_URL
@@ -16,13 +19,22 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 
-from env_config import load_env_files
-from tool_router import ToolRouter
+# 全モジュール共通のトレースログ(Shared-Logging)を import できるようにする
+SHARED_LOGGING_DIR = Path(__file__).resolve().parent.parent / "Shared-Logging"
+if str(SHARED_LOGGING_DIR) not in sys.path:
+    sys.path.insert(0, str(SHARED_LOGGING_DIR))
+
+import trace_log  # noqa: E402
+
+from env_config import load_env_files  # noqa: E402
+from tool_router import ToolRouter  # noqa: E402
 
 BASE_SYSTEM_PROMPT = (
     "あなたは商品カタログと在庫管理のアシスタントです。"
@@ -118,6 +130,7 @@ class LLMAgent:
         self.router = router
         self.config = config
         self.verbose = verbose
+        trace_log.register_secret(config.api_key)  # ログに API キーを流してしまわないように
         self.system_prompt = build_system_prompt(router)
         self._transport = transport  # テストで LLM API を差し替えるための注入口
         self._timeout = timeout
@@ -142,6 +155,25 @@ class LLMAgent:
     def _http(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=self._timeout, transport=self._transport)
 
+    @property
+    def _llm_target(self) -> str:
+        return f"{self.config.provider}/{self.config.model}"
+
+    def _request_log(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        """LLM へのリクエストをログに載せる形にする(既定は要約、DEBUG なら全文)."""
+        data: dict[str, Any] = {
+            "model": self.config.model,
+            "message_count": len(messages),
+            "tool_count": len(tools),
+            "last_message": messages[-1] if messages else None,
+        }
+        if trace_log.debug_enabled():
+            data["messages"] = messages
+            data["tool_names"] = [
+                tool.get("name") or tool.get("function", {}).get("name") for tool in tools
+            ]
+        return data
+
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """LLM が選んだツールを MCP 経由で呼び、結果を JSON 文字列で返す."""
         self._log(f"  → MCP ツール呼び出し: {name}({json.dumps(arguments, ensure_ascii=False)})")
@@ -156,23 +188,35 @@ class LLMAgent:
         tools = anthropic_tools(self.router)
         async with self._http() as http:
             for _ in range(max_rounds):
-                response = await http.post(
-                    f"{self.config.base_url}/v1/messages",
-                    headers={
-                        "x-api-key": self.config.api_key,
-                        "anthropic-version": "2023-06-01",
-                        "content-type": "application/json",
-                    },
-                    json={
-                        "model": self.config.model,
-                        "max_tokens": 1500,
-                        "system": self.system_prompt,
-                        "tools": tools,
-                        "messages": self.messages,
-                    },
-                )
-                response.raise_for_status()
-                blocks = response.json().get("content", [])
+                with trace_log.span(
+                    "llm",
+                    target=self._llm_target,
+                    data=self._request_log(self.messages, tools),
+                ) as span:
+                    response = await http.post(
+                        f"{self.config.base_url}/v1/messages",
+                        headers={
+                            "x-api-key": self.config.api_key,
+                            "anthropic-version": "2023-06-01",
+                            "content-type": "application/json",
+                        },
+                        json={
+                            "model": self.config.model,
+                            "max_tokens": 1500,
+                            "system": self.system_prompt,
+                            "tools": tools,
+                            "messages": self.messages,
+                        },
+                    )
+                    response.raise_for_status()
+                    body = response.json()
+                    blocks = body.get("content", [])
+                    span.finish(
+                        summary=str(body.get("stop_reason") or ""),
+                        status=response.status_code,
+                        usage=body.get("usage"),
+                        content=blocks,
+                    )
                 self.messages.append({"role": "assistant", "content": blocks})
 
                 tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
@@ -195,16 +239,29 @@ class LLMAgent:
         tools = openai_tools(self.router)
         async with self._http() as http:
             for _ in range(max_rounds):
-                response = await http.post(
-                    f"{self.config.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.config.api_key}",
-                        "content-type": "application/json",
-                    },
-                    json={"model": self.config.model, "messages": self.messages, "tools": tools},
-                )
-                response.raise_for_status()
-                message = response.json()["choices"][0]["message"]
+                with trace_log.span(
+                    "llm",
+                    target=self._llm_target,
+                    data=self._request_log(self.messages, tools),
+                ) as span:
+                    response = await http.post(
+                        f"{self.config.base_url}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self.config.api_key}",
+                            "content-type": "application/json",
+                        },
+                        json={"model": self.config.model, "messages": self.messages, "tools": tools},
+                    )
+                    response.raise_for_status()
+                    body = response.json()
+                    choice = body["choices"][0]
+                    message = choice["message"]
+                    span.finish(
+                        summary=str(choice.get("finish_reason") or ""),
+                        status=response.status_code,
+                        usage=body.get("usage"),
+                        message=message,
+                    )
                 self.messages.append(message)
 
                 tool_calls = message.get("tool_calls") or []

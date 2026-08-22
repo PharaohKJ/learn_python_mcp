@@ -13,11 +13,16 @@
     python MCP-Application/app.py "1万円以上の商品が欲しい"  # 単発で質問して終了
     python MCP-Application/app.py --list-tools           # 接続先とツールの一覧
     python MCP-Application/app.py --server inventory     # 特定の MCP サーバーだけに接続
+    python MCP-Application/app.py --log-file logs/a.log  # トレースログの出力先を指定
+
+このプロセスが決めたログファイルは子プロセス(MCP サーバー)にも引き継がれるので、
+依頼 1 件ごとの trace ID で LLM ・MCP サーバー・Web サービスの動きが 1 本のログに並ぶ。
 
 環境変数(プロジェクトルートか MCP-Application の `.env` に書いても読み込まれる):
     CATALOG_API_BASE_URL    商品カタログ Web サービスの URL (既定: http://127.0.0.1:8000)
     INVENTORY_API_BASE_URL  在庫管理 Web サービスの URL (既定: http://127.0.0.1:8001)
     MCP_ENV_FILE            読み込む .env のパス (--env-file と同じ)
+    MCP_LOG_FILE            トレースログの出力先 (--log-file と同じ。既定: logs/mcp-trace.log)
     ANTHROPIC_API_KEY / OPENAI_API_KEY  どちらか必須(LLM がツールを選ぶ)
 """
 
@@ -30,13 +35,14 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
-for _path in (APP_DIR, PROJECT_ROOT / "MCP-Client"):
+for _path in (APP_DIR, PROJECT_ROOT / "MCP-Client", PROJECT_ROOT / "Shared-Logging"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
 import env_config  # noqa: E402
 import mcp_client  # noqa: E402
 import servers  # noqa: E402
+import trace_log  # noqa: E402
 from llm_agent import LLMAgent, LLMConfig  # noqa: E402
 from tool_router import ToolRouter  # noqa: E402
 
@@ -102,10 +108,14 @@ async def print_servers(router: ToolRouter) -> None:
 
 
 async def ask(agent: LLMAgent, question: str) -> str:
-    """LLM に 1 ターン分の依頼をする."""
+    """LLM に 1 ターン分の依頼をする(この 1 依頼に trace ID を発番してログに残す)."""
     if agent.verbose:
         print(f"  → LLM ({agent.config.provider}/{agent.config.model}) がツールを選択します")
-    return await agent.ask(question)
+    trace_log.new_trace()
+    with trace_log.span("turn", target="user", summary=question) as span:
+        answer = await agent.ask(question)
+        span.finish(answer=answer)
+        return answer
 
 
 async def chat_loop(agent: LLMAgent, router: ToolRouter) -> int:
@@ -202,6 +212,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="API キーなどを書いた .env のパス (既定: MCP_ENV_FILE か MCP-Application/.env・プロジェクトルートの .env)",
     )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help=(
+            "トレースログ(全モジュール共通)の出力先 "
+            "(既定: 環境変数 MCP_LOG_FILE か logs/mcp-trace.log。off で無効化)"
+        ),
+    )
     parser.add_argument("--quiet", action="store_true", help="ツール呼び出しのログを表示しない")
     parser.add_argument("--debug", action="store_true", help="MCP サーバーのログ(stderr)を表示する")
     return parser
@@ -215,6 +233,14 @@ def main() -> None:
         raise SystemExit(str(exc))
     for path in loaded:
         print(f"設定を読み込みました: {path}")
+    # ログの出力先を決め、export_env=True で子プロセス(MCP サーバー)にも引き継がせる
+    log_file = trace_log.setup(
+        "mcp-application",
+        path=args.log_file,
+        export_env=True,
+        servers=args.server or servers.server_keys(),
+    )
+    print(f"トレースログ: {log_file}" if log_file else "トレースログ: 無効")
     config = resolve_llm_config()
     raise SystemExit(asyncio.run(run(args, config)))
 

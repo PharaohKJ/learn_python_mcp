@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 import pytest
+import trace_log
 from conftest import FakeLLM, openai_text, openai_tool_call
 
 import servers
@@ -354,3 +355,172 @@ def test_specs_used_by_application_point_to_running_services(web_services: dict[
 
     assert specs[0].env["CATALOG_API_BASE_URL"] == web_services["product"]
     assert specs[1].env["INVENTORY_API_BASE_URL"] == web_services["inventory"]
+
+
+# --- トレースログの確認(全モジュールが 1 ファイルに追記する) ---
+
+
+LOG_PATH = Path(os.environ["MCP_LOG_FILE"])
+SECRET_KEY = "sk-secret-for-trace-log-test"
+LOGGED_LLM = LLMConfig(provider="openai", model="gpt-test", api_key=SECRET_KEY, base_url="https://llm.test/v1")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def application_trace_log() -> Iterator[None]:
+    """このプロセスを MCP-Application と同じようにログ有効化する(app.py の main と同じ)."""
+    trace_log.setup("mcp-application")
+    yield
+    trace_log.setup("mcp-application", path="off")  # 他のテストに影響させない
+
+
+def _log_offset() -> int:
+    """今のログファイルの末尾位置(これ以降の行だけを検証する)."""
+    return LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+
+
+def _read_events(offset: int, *, trace: str | None = None, expected: int = 1) -> list[dict[str, Any]]:
+    """offset 以降に追記された行を読む(別プロセスの書き込みを少し待つ)."""
+    deadline = time.monotonic() + 10.0
+    events: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        events = []
+        with LOG_PATH.open(encoding="utf-8") as stream:
+            stream.seek(offset)
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)  # 1 行 1 JSON になっていない場合はここで失敗する
+                if trace is None or record.get("trace") == trace:
+                    events.append(record)
+        if len(events) >= expected:
+            return events
+        time.sleep(0.1)
+    return events
+
+
+def ask_as_application(session: SyncMCPSession, router: ToolRouter, llm: FakeLLM, question: str) -> tuple[str, str]:
+    """MCP-Application と同じように、1 依頼ごとに trace を発番して LLM に依頼する."""
+    agent = LLMAgent(router, LOGGED_LLM, verbose=False, transport=llm.transport)
+
+    async def turn() -> tuple[str, str]:
+        trace_log.new_trace()
+        with trace_log.span("turn", target="user", summary=question) as span:
+            answer = await agent.ask(question)
+            span.finish(answer=answer)
+        return answer, trace_log.current_trace()
+
+    return session.run(turn(), timeout=60.0)
+
+
+def test_one_log_file_records_llm_mcp_and_web_service(
+    mcp_session: SyncMCPSession, live_router: ToolRouter
+) -> None:
+    """1 依頼の流れ(LLM → MCP → REST → Web サービス)が同じ trace で 1 ファイルに残る."""
+    # limit=1 にして応答を小さく保つ(大きい data は MCP_LOG_MAX_CHARS で切り詰められるため)
+    llm = FakeLLM(
+        [
+            openai_tool_call("product__search_products", {"min_price": 10000, "limit": 1}),
+            openai_text("1万円以上の商品をご案内します。"),
+        ]
+    )
+    offset = _log_offset()
+
+    answer, trace = ask_as_application(mcp_session, live_router, llm, "1万円以上の商品が欲しい")
+
+    events = _read_events(offset, trace=trace, expected=12)
+    by_event = {event["event"]: event for event in events}
+    assert {event["component"] for event in events} >= {
+        "mcp-application",
+        "product-mcp-server",
+        "product-web-service",
+    }
+    # 依頼と回答
+    assert by_event["turn.request"]["summary"] == "1万円以上の商品が欲しい"
+    assert by_event["turn.response"]["data"]["answer"] == answer
+    # LLM への往復(2 往復目で回答が返る)
+    llm_requests = [event for event in events if event["event"] == "llm.request"]
+    llm_responses = [event for event in events if event["event"] == "llm.response"]
+    assert len(llm_requests) == len(llm_responses) == 2
+    assert llm_requests[0]["target"] == "openai/gpt-test"
+    assert llm_requests[0]["data"]["tool_count"] == len(live_router)
+    assert llm_requests[0]["data"]["last_message"]["content"] == "1万円以上の商品が欲しい"
+    chosen = llm_responses[0]["data"]["message"]["tool_calls"][0]["function"]
+    assert chosen["name"] == "product__search_products"  # LLM が選んだツールが残る
+    assert llm_responses[1]["data"]["message"]["content"] == answer
+    # MCP ツール呼び出し(クライアント側)とサーバー側の受信
+    assert by_event["mcp.call.request"]["data"]["arguments"] == {"min_price": 10000, "limit": 1}
+    assert by_event["mcp.call.request"]["target"] == "product/search_products"  # 接続先/ツール名
+    assert by_event["mcp.server.request"]["target"] == "tools/call search_products"
+    # MCP サーバー → REST → Web サービス
+    assert by_event["rest.request"]["target"] == "GET /products"
+    assert by_event["rest.response"]["data"]["status"] == 200
+    assert by_event["web.request"]["component"] == "product-web-service"
+    assert by_event["web.response"]["data"]["status"] == 200
+    assert by_event["web.response"]["data"]["body"]["total"] == by_event["rest.response"]["data"]["body"]["total"]
+    # 所要時間はレスポンス行にだけ付く
+    assert by_event["rest.response"]["elapsed_ms"] >= 0
+    assert "elapsed_ms" not in by_event["rest.request"]
+
+
+def test_trace_log_keeps_parent_child_chain(mcp_session: SyncMCPSession, live_router: ToolRouter) -> None:
+    """span の親子が turn → mcp.call → mcp.server → rest → web と繋がる."""
+    llm = FakeLLM(
+        [
+            openai_tool_call("inventory__search_inventory", {"min_quantity": 1, "limit": 5}),
+            openai_text("在庫をご案内します。"),
+        ]
+    )
+    offset = _log_offset()
+
+    _, trace = ask_as_application(mcp_session, live_router, llm, "在庫が1個以上ある製品を教えて")
+
+    events = _read_events(offset, trace=trace, expected=12)
+    requests = {event["event"]: event for event in events if event["event"].endswith(".request")}
+    assert requests["turn.request"]["parent"] == ""
+    assert requests["mcp.call.request"]["parent"] == requests["turn.request"]["span"]
+    assert requests["mcp.server.request"]["parent"] == requests["mcp.call.request"]["span"]
+    assert requests["rest.request"]["parent"] == requests["mcp.server.request"]["span"]
+    assert requests["web.request"]["parent"] == requests["rest.request"]["span"]
+    assert requests["web.request"]["component"] == "inventory-web-service"
+    # llm も turn の子になる
+    llm_request = next(event for event in events if event["event"] == "llm.request")
+    assert llm_request["parent"] == requests["turn.request"]["span"]
+
+
+def test_trace_log_records_tool_error_and_hides_api_key(
+    mcp_session: SyncMCPSession, live_router: ToolRouter
+) -> None:
+    """失敗した呼び出しも記録され、LLM の API キーはログに出ない."""
+    llm = FakeLLM(
+        [
+            openai_tool_call("product__get_product", {"product_id": 999999}),
+            openai_text("その商品は見つかりませんでした。"),
+        ]
+    )
+    offset = _log_offset()
+
+    _, trace = ask_as_application(mcp_session, live_router, llm, "ID 999999 の商品を教えて")
+
+    events = _read_events(offset, trace=trace, expected=12)
+    names = [event["event"] for event in events]
+    assert "rest.error" in names
+    assert "mcp.call.error" in names
+    rest_error = next(event for event in events if event["event"] == "rest.error")
+    assert "API エラー (404)" in rest_error["summary"]
+    # Web サービス側は 404 を返したことが記録されている
+    web_response = next(event for event in events if event["event"] == "web.response")
+    assert web_response["data"]["status"] == 404
+    # API キーはどこにも書かれていない
+    raw = LOG_PATH.read_text(encoding="utf-8")
+    assert SECRET_KEY not in raw
+    assert "Authorization" not in raw
+
+
+def test_trace_log_lines_are_valid_json_lines() -> None:
+    """他のテストが書いた行も含めて、常に 1 行 1 JSON になっている."""
+    lines = [line for line in LOG_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) >= 10
+    for line in lines:
+        record = json.loads(line)
+        assert {"ts", "component", "event", "trace", "span", "pid"} <= set(record)

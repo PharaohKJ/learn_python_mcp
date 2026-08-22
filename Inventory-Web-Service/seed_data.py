@@ -20,7 +20,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Shared-Logging"))
 
+import trace_log  # noqa: E402
 from inventory_app import crud, models, schemas  # noqa: E402
 from inventory_app.database import SessionLocal, init_db  # noqa: E402
 
@@ -130,6 +132,17 @@ def seed(*, do_reset: bool = False) -> None:
             created_items += 1
 
         summary = crud.stats(db)
+        trace_log.log_event(
+            "seed.done",
+            target="product-inventory",
+            summary=f"新規在庫 {created_items} 件 / 新規履歴 {created_movements} 件",
+            data={
+                "reset": do_reset,
+                "created_items": created_items,
+                "created_movements": created_movements,
+                **summary,
+            },
+        )
         print(f"サンプルデータ登録完了: 新規在庫アイテム {created_items} 件 / 新規変動履歴 {created_movements} 件")
         print(
             "現在の状態: 在庫アイテム {item_count} 件 / 変動履歴 {movement_count} 件 / "
@@ -143,6 +156,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="在庫管理のサンプルデータを登録する")
     parser.add_argument("--reset", action="store_true", help="既存データを削除してから登録する")
     args = parser.parse_args()
+    trace_log.setup("inventory-seed")  # 共通のトレースログに登録作業も残す
     seed(do_reset=args.reset)
 
 

@@ -12,6 +12,7 @@ MCP(Model Context Protocol) の可能性を検証するためのサンプル一�
 | `Product-Web-Service/` | 商品・タグを CRUD する REST API over JSON | サーバーがラップする外部サービス |
 | `Inventory-MCP-Server/` | 在庫管理 REST API をラップした MCP サーバー(ツール 10 個) | Server |
 | `Inventory-Web-Service/` | 製品の在庫数と変動履歴を扱う REST API over JSON | サーバーがラップする外部サービス |
+| `Shared-Logging/` | **全モジュール共通のトレースログ**。リクエスト・レスポンスを 1 つのファイルに記録し、読むためのビューアも提供 | (MCP の外側) |
 
 ```
                                        +-- MCP-Client #1 --(stdio)--> Product-MCP-Server ---(REST/JSON)--> Product-Web-Service --> SQLite
@@ -26,6 +27,7 @@ MCP(Model Context Protocol) の可能性を検証するためのサンプル一�
 - **`MCP-Client` は 1 サーバーにつき 1 インスタンス**。`MCP-Application` が 2 つ(以上)のインスタンスを持ち、`tool_router.py` が全サーバーのツールを 1 つのカタログにまとめて LLM に渡します。ツール名は `product__search_products` / `inventory__adjust_stock` のように **サーバー名を接頭辞**にして衝突を避け、呼び出しは元のツール名へ戻して該当サーバーへ送ります。
 - 自然言語の解釈はすべて LLM に任せています。**LLM の API キーは必須**で、キー無しで動くルールベースの代替実装は意図的に持っていません(MCP サーバーと LLM でどこまでできるかを検証するため)。
 - MCP は stdio トランスポートなので、**MCP サーバーは Application が子プロセスとして起動**します(常駐は Web サービスだけ)。
+- 上の矢印すべて(LLM との往復も含む)が **1 つのログファイルに時系列で記録**されます。詳細は「[ログ(モジュール連携の記録)](#ログモジュール連携の記録)」を参照。
 
 ## ディレクトリ構成
 
@@ -56,6 +58,14 @@ MCP(Model Context Protocol) の可能性を検証するためのサンプル一�
 │   ├── inventory_app/         #   main / database / models / schemas / crud / routers
 │   ├── seed_data.py           #   サンプルデータ登録(在庫 16 件・変動履歴 52 件)
 │   └── tests/
+├── Shared-Logging/             # ⑧ 全モジュール共通のトレースログ
+│   ├── trace_log.py            #   記録の本体(JSON Lines を 1 ファイルに追記 / trace の伝播)
+│   ├── fastapi_trace.py        #   Web サービス用の HTTP ミドルウェア
+│   ├── mcp_trace.py            #   MCP サーバー用のミドルウェア(ツール関数は無改造)
+│   ├── show_trace.py           #   ログを時系列で読むビューア(--full / --stats)
+│   └── tests/
+├── logs/                       # ログの既定出力先(git 管理外)
+├── conftest.py                 # テスト中はログを一時ファイルに逃がす
 ├── .env.example               # API キー設定のサンプル(コピーして .env を作る)
 ├── run_demo.sh                # デモ一括実行(2 サービス起動 → サンプル登録 → チャット)
 └── requirements.txt
@@ -303,6 +313,123 @@ with SyncMCPSession([product, inventory]) as session:
     session.client("product").tool_names
 ```
 
+## ログ(モジュール連携の記録)
+
+研究目的で「どのモジュールがどう連携したのか」を後から追えるように、**全プロセスが 1 つのログファイルに追記**します。記録されるのは次の 4 層です。
+
+1. **LLM との往復**(送った依頼とツール一覧、選ばれたツール、回答、トークン数)
+2. **MCP ツール呼び出し**(クライアント側 = どの接続に何を渡したか / サーバー側 = 何を受け取って何を返したか)
+3. **MCP サーバー → Web サービスの REST 呼び出し**(URL・クエリ・ボディ・ステータス・応答本文)
+4. **Web サービスが受けた HTTP リクエストと返したレスポンス**
+
+### 使い方(出力先の指定)
+
+出力先は **環境変数 `MCP_LOG_FILE`**、または Application の **`--log-file`** で指定します(既定は `logs/mcp-trace.log`)。
+
+```bash
+./run_demo.sh "1万円以上の商品が欲しい"                    # 既定の logs/mcp-trace.log に記録
+MCP_LOG_FILE=logs/exp-001.log ./run_demo.sh "..."          # 実験ごとにファイルを分ける
+MCP_LOG_LEVEL=DEBUG MCP_LOG_MAX_CHARS=20000 ./run_demo.sh  # LLM への送信内容も全文記録
+MCP_LOG_FILE=off ./run_demo.sh                             # ログを取らない
+
+# 各モジュールを個別に起動する場合も同じファイルを渡すだけ
+MCP_LOG_FILE=$PWD/logs/exp-001.log .venv/bin/python -m uvicorn product_app.main:app --app-dir Product-Web-Service --port 8765
+MCP_LOG_FILE=$PWD/logs/exp-001.log .venv/bin/python MCP-Application/app.py "在庫切れの製品は？"
+.venv/bin/python MCP-Application/app.py --log-file logs/exp-002.log "..."
+```
+
+`MCP-Application` は決定したパスを環境変数に書き戻すので、**子プロセスとして起動される MCP サーバーには自動で引き継がれます**(Web サービスは別に起動するので、`run_demo.sh` が同じ値を export して揃えています)。
+
+### 読み方
+
+```bash
+.venv/bin/python Shared-Logging/show_trace.py --last 1          # 直前の依頼 1 件の流れ
+.venv/bin/python Shared-Logging/show_trace.py --last 1 --full   # リクエスト/レスポンス本文も
+.venv/bin/python Shared-Logging/show_trace.py --trace 3f2a1b    # trace ID で絞る
+.venv/bin/python Shared-Logging/show_trace.py --stats           # モジュール別・イベント別の件数と遅い操作
+.venv/bin/python Shared-Logging/show_trace.py --component mcp-application --event llm
+tail -f logs/mcp-trace.log | jq -c '{ts,component,event,target}'   # 生の JSON を追いかける
+```
+
+表示例(1 依頼 = 1 trace。ひとつのツール呼び出しが 4 層を貫くのが見えます):
+
+```
+=== trace 60160a8e8a8ac710 | 2026-08-22T04:35:57.316Z | mcp-application, product-mcp-server, product-web-service
+=== 依頼: 1万円以上の商品が欲しい
+04:35:57.316 [mcp-application     ] → turn.request user "1万円以上の商品が欲しい"
+04:35:57.317 [mcp-application     ]   → llm.request openai/gpt-4o-mini
+04:35:57.317 [mcp-application     ]   ← llm.response openai/gpt-4o-mini "tool_calls" 812.4ms
+04:35:57.317 [mcp-application     ]   → mcp.call.request product/search_products
+04:35:57.318 [product-mcp-server  ]     → mcp.server.request tools/call search_products
+04:35:57.318 [product-mcp-server  ]       → rest.request GET /products
+04:35:57.321 [product-web-service ]         → web.request GET /products
+04:35:57.327 [product-web-service ]         ← web.response GET /products "200" 6.1ms
+04:35:57.329 [product-mcp-server  ]       ← rest.response GET /products "200" 11.0ms
+04:35:57.330 [product-mcp-server  ]     ← mcp.server.response tools/call search_products 12.1ms
+04:35:57.330 [mcp-application     ]   ← mcp.call.response product/search_products 11.9ms
+04:35:57.331 [mcp-application     ]   → llm.request openai/gpt-4o-mini
+04:35:57.930 [mcp-application     ]   ← llm.response openai/gpt-4o-mini "stop" 599.2ms
+04:35:57.930 [mcp-application     ] ← turn.response user 1213.7ms
+```
+
+### 形式(1 行 1 イベントの JSON Lines)
+
+```json
+{"ts":"2026-08-22T04:35:57.318Z","component":"product-mcp-server","event":"rest.request",
+ "trace":"60160a8e8a8ac710","span":"d25353f3","parent":"a001d907","pid":64871,
+ "target":"GET /products","data":{"url":"http://127.0.0.1:8765/products","params":[["min_price",10000]]}}
+```
+
+| フィールド | 意味 |
+| --- | --- |
+| `ts` | UTC の ISO8601(ミリ秒) |
+| `component` | どのモジュールが書いたか(`mcp-application` / `product-mcp-server` / `product-web-service` / `inventory-*` / `*-seed`) |
+| `event` | `<種別>.request` / `.response` / `.error` の対 |
+| `trace` | **ユーザーの 1 依頼に対して発番される ID**。モジュールを越えて伝播される |
+| `span` / `parent` | 1 操作の ID と呼び出し元の ID(入れ子を表す) |
+| `elapsed_ms` | 所要時間(レスポンス行にだけ付く) |
+| `target` | 対象(`GET /products`, `product/search_products`, `openai/gpt-4o-mini` など) |
+| `summary` | 1 行要約(依頼文、ステータス、エラーメッセージ) |
+| `data` | リクエスト/レスポンスの中身(引数・ボディ・本文・トークン数など) |
+
+主なイベント:
+
+| イベント | 書くモジュール | 内容 |
+| --- | --- | --- |
+| `component.start` | 全部 | プロセス起動(ログファイル・DB URL・ラップ先 URL) |
+| `turn.*` | MCP-Application | ユーザーの依頼 1 件と最終回答 |
+| `llm.*` | MCP-Application | LLM へのリクエスト(メッセージ数・ツール数・直前のメッセージ)と応答(選んだツール・回答文・`usage`) |
+| `mcp.connect` | MCP-Client | 接続と取得したツール一覧 |
+| `mcp.call.*` | MCP-Client | ツール呼び出し(引数)と結果 |
+| `mcp.server.*` | MCP サーバー | 受信した MCP リクエスト(`initialize` / `tools/list` / `tools/call`)と応答 |
+| `rest.*` | MCP サーバー | ラップ先 Web サービスへの HTTP 呼び出しと応答 |
+| `web.*` | Web サービス | 受けた HTTP リクエストと返したレスポンス |
+| `seed.done` | seed スクリプト | サンプルデータ登録後の件数(実験時のデータ状態の記録) |
+
+### trace の伝播(ここが設計の中身)
+
+```
+MCP-Application   new_trace() で 1 依頼に ID を発番
+   │ MCP の _meta {"traceId", "parentSpanId"}      ← MCP-Client が付与
+   ▼
+MCP サーバー      ミドルウェアが ctx.meta から引き継ぐ
+   │ HTTP ヘッダ X-Trace-Id / X-Parent-Span-Id
+   ▼
+Web サービス      ミドルウェアがヘッダから引き継ぐ(レスポンスにも X-Trace-Id を返す)
+```
+
+この仕組みのおかげで `grep <trace ID> logs/mcp-trace.log` だけで 1 依頼分の全モジュールの動きが揃います。プロセス内の入れ子は `contextvars` で追っているので、ツール関数に引数を追加する必要はありません(22 個のツール関数は無改造です)。
+
+### 設計上の判断と制約
+
+- **標準の `logging` + 追記モードの `FileHandler`** を使っています。POSIX では `O_APPEND` で開いたファイルへの 1 回の `write` は事実上アトミックなので、**1 イベント = 1 行 = 1 write** に収める限り複数プロセスが同じファイルに追記しても行が混ざりません(専用のログ収集プロセスや `SocketHandler` は不要と判断しました)。テストで 3 プロセス同時追記を検証しています。
+- その前提を守るため、`data` は `MCP_LOG_MAX_CHARS`(既定 2000 文字)で**必ず切り詰め**ます(切り詰めた場合は `{"_truncated": 元の長さ, "text": 先頭 N 文字}`)。全文を残したい実験ではこの値を大きくしてください。
+- **API キーなどの秘密は記録しません**。HTTP ヘッダ自体を記録しない上で、`api_key` / `authorization` / `token` / `secret` / `password` を含むキー名の値を `***` にし、LLM のキーは実値でも置換します。
+- ログを有効にするのは各プロセスの起動時の `trace_log.setup(<モジュール名>)` だけです。**ライブラリとして使う `MCP-Client` は自分では `setup` しません**(記録するかどうかの判断は Host の責務)。ただし trace の伝播だけはログ無効でも行われます。
+- ローテーションはしていません(実験ごとに `MCP_LOG_FILE` を分ける想定)。`logs/` は `.gitignore` 済みです。
+- pytest 実行中はルートの `conftest.py` が一時ファイルに向けるので、`logs/mcp-trace.log` は汚れません。
+- 実装: `Shared-Logging/trace_log.py`(本体) / `fastapi_trace.py`(FastAPI ミドルウェア) / `mcp_trace.py`(MCP サーバーミドルウェア)。各モジュールは `sys.path` に `Shared-Logging` を追加して `import trace_log` しています。
+
 ## API キーの設定方法(`.env` / 環境変数)
 
 API キーは **`.env` ファイル**か **環境変数**のどちらでも設定できます(`python-dotenv` を使用)。`.env` はコマンドを打ち直しても残るので普段はこちらが便利です。
@@ -397,6 +524,10 @@ LLM の API キーが必要です。ANTHROPIC_API_KEY か OPENAI_API_KEY を設�
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | 使用するモデル名 | `claude-sonnet-4-5` / `gpt-4o-mini` |
 | `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` | API のエンドポイント(互換 API 用) | 各社の既定 URL |
 | `MCP_ENV_FILE` | 読み込む `.env` のパス(`--env-file` と同じ。旧名 `CATALOG_ENV_FILE`) | 未設定 |
+| `MCP_LOG_FILE` | 全モジュール共通のトレースログの出力先(`off` で無効化) | `logs/mcp-trace.log` |
+| `MCP_LOG_MAX_CHARS` | 1 イベントの `data` の上限文字数(超えた分は切り詰め) | `2000` |
+| `MCP_LOG_LEVEL` | `DEBUG` にすると LLM に送ったメッセージ全体も記録 | `INFO` |
+| `MCP_LOG_STDERR` | `1` にすると標準エラー出力にも同じ行を出す | 未設定 |
 
 `run_demo.sh` は `PORT`(商品カタログ, 既定 8765) と `INVENTORY_PORT`(在庫管理, 既定 8766) を見ます。
 

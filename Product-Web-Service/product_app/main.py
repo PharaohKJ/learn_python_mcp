@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI
 from sqlalchemy.orm import Session
 
 from . import crud
-from .database import get_db, init_db
+from .database import DATABASE_URL, get_db, init_db
 from .routers import products, tags
+
+# 全モジュール共通のトレースログ(Shared-Logging)を import できるようにする
+SHARED_LOGGING_DIR = Path(__file__).resolve().parents[2] / "Shared-Logging"
+if str(SHARED_LOGGING_DIR) not in sys.path:
+    sys.path.insert(0, str(SHARED_LOGGING_DIR))
+
+from fastapi_trace import install as install_trace_log  # noqa: E402
 
 
 @asynccontextmanager
@@ -29,6 +38,9 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+# リクエスト・レスポンスを共通のトレースログへ記録する(出力先は環境変数 MCP_LOG_FILE)
+install_trace_log(app, "product-web-service", database_url=DATABASE_URL)
 
 app.include_router(products.router)
 app.include_router(tags.router)

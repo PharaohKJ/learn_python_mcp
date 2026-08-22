@@ -10,3 +10,6 @@ Inventory-Web-Service/data/
 .env
 .env.*
 !.env.example
+
+# 共通トレースログ(Shared-Logging)の出力先
+logs/
